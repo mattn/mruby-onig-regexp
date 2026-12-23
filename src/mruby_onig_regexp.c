@@ -34,6 +34,9 @@ THE SOFTWARE.
 #include <mruby/data.h>
 #include <mruby/variable.h>
 #include <mruby/presym.h>
+#if MRUBY_RELEASE_NO >= 40100
+#include <mruby/internal.h>
+#endif
 #ifdef _MSC_VER
 #define ONIG_EXTERN extern
 #endif
@@ -102,11 +105,13 @@ static struct RClass* cls_onig_match_data_cache;
 #define ONIG_CACHE_REGEXP_CLASS(c)     ((void)0)
 #define ONIG_CACHE_MATCH_DATA_CLASS(c) ((void)0)
 
+#if MRUBY_RELEASE_NO < 40100
 static mrb_sym
 onig_dollar_number_sym(mrb_state* mrb, int idx) {
   char const n[] = { '$', (char)('0' + idx) };
   return mrb_intern(mrb, n, 2);
 }
+#endif
 #endif
 
 static const char utf8len_codepage[256] =
@@ -234,6 +239,22 @@ create_onig_region(mrb_state* mrb, mrb_value const str, mrb_value rex) {
   return c;
 }
 
+#if MRUBY_RELEASE_NO >= 40100
+/* The compiler reads all numbered and special captures through the
+ * current method's $~. A regular global would leak matches across calls. */
+static mrb_value
+onig_backref(mrb_state *mrb) {
+  return mrb_vm_svar_get(mrb, MRB_SVAR_BACKREF);
+}
+
+static void
+onig_gv_set(mrb_state *mrb, mrb_value match) {
+  if (!mrb_nil_p(match) && (!mrb_data_p(match) || DATA_TYPE(match) != &mrb_onig_region_type)) {
+    mrb_raise(mrb, E_TYPE_ERROR, "expected MatchData or nil for $~");
+  }
+  mrb_vm_svar_set(mrb, MRB_SVAR_BACKREF, match);
+}
+#else
 #define MATCH_VALUE_NIL_OR(v) (mrb_nil_p(match_value) ? mrb_nil_value() : (v))
 
 static void
@@ -272,7 +293,25 @@ onig_gv_set(mrb_state* mrb, mrb_value match_value) {
   }
 }
 
-#define MISMATCH_NIL_OR(v) (result == ONIG_MISMATCH ? mrb_nil_value() : (v))
+#endif
+
+static mrb_bool
+onig_publishes_backref(mrb_state *mrb) {
+  return mrb_class_get_id(mrb, MRB_SYM(Regexp)) == ONIG_REGEXP_CLASS(mrb) &&
+    mrb_bool(mrb_obj_iv_get(mrb, (struct RObject*)ONIG_REGEXP_CLASS(mrb), MRB_IVSYM(set_global_variables)));
+}
+
+static void
+onig_publish_match(mrb_state *mrb, mrb_value match) {
+  if (onig_publishes_backref(mrb)) {
+    onig_gv_set(mrb, match);
+#if MRUBY_RELEASE_NO >= 40100
+    return;
+#endif
+  }
+  /* With a different Regexp implementation, leave its $~ alone. */
+  mrb_obj_iv_set(mrb, (struct RObject*)ONIG_REGEXP_CLASS(mrb), MRB_IVSYM(last_match), match);
+}
 
 static int
 onig_match_common(mrb_state* mrb, OnigRegex reg, mrb_value match_value, mrb_value str, int pos) {
@@ -288,13 +327,7 @@ onig_match_common(mrb_state* mrb, OnigRegex reg, mrb_value match_value, mrb_valu
     mrb_raise(mrb, E_REGEXP_ERROR, err);
   }
 
-  mrb_obj_iv_set(mrb, (struct RObject*)ONIG_REGEXP_CLASS(mrb), MRB_IVSYM(last_match), MISMATCH_NIL_OR(match_value));
-
-  if (mrb_class_get_id(mrb, MRB_SYM(Regexp)) == ONIG_REGEXP_CLASS(mrb) &&
-    mrb_bool(mrb_obj_iv_get(mrb, (struct RObject*)ONIG_REGEXP_CLASS(mrb), MRB_IVSYM(set_global_variables))))
-  {
-    onig_gv_set(mrb, MISMATCH_NIL_OR(match_value));
-  }
+  onig_publish_match(mrb, result == ONIG_MISMATCH ? mrb_nil_value() : match_value);
 
   return result;
 }
@@ -321,10 +354,12 @@ onig_regexp_match(mrb_state *mrb, mrb_value self) {
 
   mrb_get_args(mrb, "o|i&", &str, &pos, &block);
   if (mrb_nil_p(str)) {
+    onig_publish_match(mrb, mrb_nil_value());
     return mrb_nil_value();
   }
   str = reg_operand(mrb, str);
   if (pos < 0 || (pos > 0 && pos >= RSTRING_LEN(str))) {
+    onig_publish_match(mrb, mrb_nil_value());
     return mrb_nil_value();
   }
 
@@ -341,6 +376,65 @@ onig_regexp_match(mrb_state *mrb, mrb_value self) {
     return mrb_yield(mrb, block, ret);
   }
 }
+
+#if MRUBY_RELEASE_NO >= 40100
+/* The VM skips C frames when locating the owner of $~. An extra Ruby wrapper around
+ * Regexp#match would leave the backreferences in the wrapper rather than its caller. */
+static mrb_value
+onig_index_match(mrb_state *mrb, mrb_value re) {
+  mrb_value str = mrb_get_arg1(mrb);
+  mrb_value md = mrb_funcall(mrb, re, "match", 1, str);
+  return mrb_nil_p(md) ? md : mrb_funcall(mrb, md, "begin", 1, mrb_int_value(mrb, 0));
+}
+
+static mrb_value
+onig_case_match(mrb_state *mrb, mrb_value re) {
+  mrb_value str = mrb_get_arg1(mrb);
+  if (!mrb_symbol_p(str)) str = mrb_check_string_type(mrb, str);
+  if (mrb_nil_p(str)) {
+    onig_publish_match(mrb, mrb_nil_value());
+    return mrb_false_value();
+  }
+  return mrb_bool_value(!mrb_nil_p(mrb_funcall(mrb, re, "match", 1, str)));
+}
+
+static mrb_value
+onig_string_pattern(mrb_state *mrb, mrb_value re) {
+  if (!mrb_string_p(re)) return re;
+  return mrb_obj_new(mrb, mrb_class_get_id(mrb, MRB_SYM(Regexp)), 1, &re);
+}
+
+static mrb_value
+onig_string_index(mrb_state *mrb, mrb_value str) {
+  mrb_value re = onig_string_pattern(mrb, mrb_get_arg1(mrb));
+  return mrb_funcall(mrb, re, "=~", 1, str);
+}
+
+static mrb_value
+onig_string_match(mrb_state *mrb, mrb_value str) {
+  mrb_value re, block, args[2];
+  args[0] = str;
+  mrb_int argc = mrb_get_args(mrb, "o|o&", &re, &args[1], &block);
+  re = onig_string_pattern(mrb, re);
+  return mrb_funcall_with_block(mrb, re, mrb_intern_lit(mrb, "match"), argc, args, block);
+}
+
+static mrb_value
+onig_last_match(mrb_state *mrb, mrb_value klass) {
+  mrb_value n;
+  mrb_value md = onig_publishes_backref(mrb) ? onig_backref(mrb)
+    : mrb_obj_iv_get(mrb, mrb_obj_ptr(klass), MRB_IVSYM(last_match));
+  if (mrb_get_args(mrb, "|o", &n) == 0 || mrb_nil_p(md)) return md;
+  return mrb_funcall(mrb, md, "[]", 1, n);
+}
+
+static mrb_value
+onig_set_last_match(mrb_state *mrb, mrb_value klass) {
+  mrb_value match = mrb_get_arg1(mrb);
+  onig_publish_match(mrb, match);
+  return match;
+}
+#endif
 
 static mrb_value
 onig_regexp_match_p(mrb_state *mrb, mrb_value self) {
@@ -1117,7 +1211,7 @@ string_split(mrb_state* mrb, mrb_value self) {
   }
 
   mrb_obj_iv_set(mrb, (struct RObject*)ONIG_REGEXP_CLASS(mrb), MRB_IVSYM(set_global_variables), last_set_global_variables);
-  onig_gv_set(mrb, match_value);
+  if (onig_publishes_backref(mrb)) onig_gv_set(mrb, match_value);
 
   if (RSTRING_LEN(self) > 0 && (!lim_p || RSTRING_LEN(self) > beg || limit < 0)) {
     if (RSTRING_LEN(self) == beg)
@@ -1186,6 +1280,11 @@ string_sub(mrb_state* mrb, mrb_value self) {
 
 static mrb_value
 onig_regexp_clear_global_variables(mrb_state* mrb, mrb_value self) {
+#if MRUBY_RELEASE_NO >= 40100
+  if (mrb_class_get_id(mrb, MRB_SYM(Regexp)) == ONIG_REGEXP_CLASS(mrb)) {
+    onig_gv_set(mrb, mrb_nil_value());
+  }
+#else
   mrb_gv_remove(mrb, ONIG_SYM_TILDE(mrb));
   mrb_gv_remove(mrb, ONIG_SYM_AMPERSAND(mrb));
   mrb_gv_remove(mrb, ONIG_SYM_BACKTICK(mrb));
@@ -1197,6 +1296,7 @@ onig_regexp_clear_global_variables(mrb_state* mrb, mrb_value self) {
   for (idx = 1; idx < 10; ++idx) {
     mrb_gv_remove(mrb, ONIG_SYM_NUMBER(mrb, idx));
   }
+#endif
 
   return self;
 }
@@ -1330,6 +1430,17 @@ mrb_mruby_onig_regexp_gem_init(mrb_state* mrb) {
   mrb_define_method(mrb, cls_onig_regexp, "initialize", onig_regexp_initialize, MRB_ARGS_REQ(1) | MRB_ARGS_OPT(2));
   mrb_define_method(mrb, cls_onig_regexp, "==", onig_regexp_equal, MRB_ARGS_REQ(1));
   mrb_define_method(mrb, cls_onig_regexp, "match", onig_regexp_match, MRB_ARGS_REQ(1) | MRB_ARGS_OPT(1));
+#if MRUBY_RELEASE_NO >= 40100
+  if (!mrb_class_defined(mrb, "Regexp")) {
+    mrb_gv_define_virtual(mrb, ONIG_SYM_TILDE(mrb), onig_backref, onig_gv_set);
+  }
+  mrb_define_class_method(mrb, cls_onig_regexp, "last_match", onig_last_match, MRB_ARGS_OPT(1));
+  mrb_define_class_method(mrb, cls_onig_regexp, "last_match=", onig_set_last_match, MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, cls_onig_regexp, "=~", onig_index_match, MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, cls_onig_regexp, "===", onig_case_match, MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, mrb->string_class, "onig_regexp_index_match", onig_string_index, MRB_ARGS_REQ(1));
+  mrb_define_method(mrb, mrb->string_class, "onig_regexp_match", onig_string_match, MRB_ARGS_ARG(1, 1));
+#endif
   mrb_define_method(mrb, cls_onig_regexp, "match?", onig_regexp_match_p, MRB_ARGS_REQ(1) | MRB_ARGS_OPT(1));
   mrb_define_method(mrb, cls_onig_regexp, "casefold?", onig_regexp_casefold_p, MRB_ARGS_NONE());
   mrb_define_method(mrb, cls_onig_regexp, "named_captures", onig_regexp_named_captures, MRB_ARGS_NONE());

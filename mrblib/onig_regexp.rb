@@ -10,13 +10,29 @@ class OnigRegexp
     @memo[as]
   end
 
-  # ISO 15.2.15.6.3
-  def self.last_match
-    @last_match
-  end
+  # mruby 4.1 and later provide these in C to keep $~ in the caller's scope.
+  unless respond_to?(:last_match)
+    # ISO 15.2.15.6.3
+    def self.last_match
+      @last_match
+    end
 
-  def self.last_match=(match)
-    @last_match = match
+    def self.last_match=(match)
+      @last_match = match
+    end
+
+    # ISO 15.2.15.7.4
+    def ===(str)
+      not self.match(str).nil?
+    rescue TypeError
+      false
+    end
+
+    # ISO 15.2.15.7.5
+    def =~(str)
+      m = self.match(str)
+      m ? m.begin(0) : nil
+    end
   end
 
   # True when +obj+ is usable as a regexp argument. This accepts both
@@ -40,24 +56,35 @@ class OnigRegexp
     initialize(other.source, other.options)
   end
 
-  # ISO 15.2.15.7.4
-  def ===(str)
-    not self.match(str).nil?
-  rescue TypeError
-    false
-  end
-
-  # ISO 15.2.15.7.5
-  def =~(str)
-    m = self.match(str)
-    m ? m.begin(0) : nil
-  end
-
   # ISO 15.2.15.7.8
   attr_reader :source
 end
 
 class OnigMatchData
+  # https://github.com/mruby/mruby/pull/7281 or later use __group,
+  # __pre_match, __post_match and __last_group for $&, $1..$9, $`, $'
+  # and $+.
+
+  def __group(n)
+    self[n]
+  end
+
+  def __pre_match
+    pre_match
+  end
+
+  def __post_match
+    post_match
+  end
+
+  def __last_group
+    last = nil
+    captures.each do |capture|
+      last = capture if capture
+    end
+    last
+  end
+
   def named_captures(symbolize_names: false)
     names.to_h do |name|
       n = symbolize_names ? name.to_sym : name
@@ -71,20 +98,24 @@ class OnigMatchData
 end
 
 class String
-  # ISO 15.2.10.5.5
-  def =~(a)
-    begin
-      (a.class.to_s == 'String' ?  Regexp.new(a.to_s) : a) =~ self
-    rescue
-      false
+  if method_defined?(:onig_regexp_match)
+    alias_method :=~, :onig_regexp_index_match
+    alias_method :match, :onig_regexp_match
+  else
+    # ISO 15.2.10.5.5
+    def =~(a)
+      begin
+        (a.class.to_s == 'String' ?  Regexp.new(a.to_s) : a) =~ self
+      rescue
+        false
+      end
+    end
+
+    # ISO 15.2.10.5.27
+    def match(re, pos=0, &block)
+      re.match(self, pos, &block)
     end
   end
-
-  # ISO 15.2.10.5.27
-  def match(re, pos=0, &block)
-    re.match(self, pos, &block)
-  end
-
 
   # redefine methods with oniguruma regexp version
   %i[sub gsub split scan].each do |v|
