@@ -510,48 +510,91 @@ prev_regexp = Regexp
 Regexp = OnigRegexp
 
 # global variables
+if MRUBY_RELEASE_NO >= 40100
+  def onig_nested_match
+    OnigRegexp.new('other-(\\d+)') =~ 'other-42'
+    $1
+  end
+
+  assert('backreferences belong to the calling method') do
+    assert_equal 'abc', 'abc'.match('(abc)')[0]
+    assert_equal 'abc', $1
+    assert_equal 0, 'abc' =~ OnigRegexp.new('(ab)(c)?')
+    assert_equal 'ab', $1
+    assert_equal '42', onig_nested_match
+    assert_equal 'ab', $1
+    assert_equal 'c', $+
+    assert_equal 'c', OnigRegexp.last_match(2)
+    assert_true(OnigRegexp.new('(a)') === 'abc')
+    assert_equal 'a', $&
+    assert_equal 'bc', $'
+    assert_equal 'abc', 'abc'.match(OnigRegexp.new('(abc)'))[0]
+    assert_equal 'abc', $1
+    assert_equal 'abc', 'xabc'.match(OnigRegexp.new('(abc)'), 1) { |m| m[1] }
+    assert_equal 'abc', $1
+    assert_true 'x'.match?(OnigRegexp.new('x'))
+    assert_equal 'abc', $1
+    assert_nil 'x' =~ OnigRegexp.new('y')
+    assert_nil $~
+    assert_nil $1
+  end
+
+  assert('publishing a match, assigning $~ and clearing backreferences') do
+    m = OnigRegexp.new('(a)').match('a')
+    $~ = nil
+    assert_nil OnigRegexp.last_match
+    $~ = m
+    assert_equal 'a', $1
+    assert_raise(TypeError) { $~ = 42 }
+    OnigRegexp.clear_global_variables
+    assert_nil $1
+    OnigRegexp.new('(b)').match('b')
+    assert_equal 'b', $1
+  end
+end
+
 assert('$~') do
-  m = onig_match_data_example
+  m = OnigRegexp.new('(\w+)(\w)').match('+aaabb-')
   assert_equal m[0], $~[0]
 
-  onig_mismatch_data_example
+  OnigRegexp.new('abc').match('z')
   assert_nil $~
 end
 
 assert('$&') do
-  m = onig_match_data_example
+  m = OnigRegexp.new('(\w+)(\w)').match('+aaabb-')
   assert_equal m[0], $&
 
-  onig_mismatch_data_example
+  OnigRegexp.new('abc').match('z')
   assert_nil $&
 end
 
 assert('$`') do
-  m = onig_match_data_example
+  m = OnigRegexp.new('(\w+)(\w)').match('+aaabb-')
   assert_equal m.pre_match, $`
 
-  onig_mismatch_data_example
+  OnigRegexp.new('abc').match('z')
   assert_nil $`
 end
 
 assert('$\'') do
-  m = onig_match_data_example
+  m = OnigRegexp.new('(\w+)(\w)').match('+aaabb-')
   assert_equal m.post_match, $'
 
-  onig_mismatch_data_example
+  OnigRegexp.new('abc').match('z')
   assert_nil $'
 end
 
 assert('$+') do
-  m = onig_match_data_example
+  m = OnigRegexp.new('(\w+)(\w)').match('+aaabb-')
   assert_equal m[-1], $+
 
-  onig_mismatch_data_example
+  OnigRegexp.new('abc').match('z')
   assert_nil $+
 end
 
 assert('$1 to $9') do
-  onig_match_data_example
+  OnigRegexp.new('(\w+)(\w)').match('+aaabb-')
   assert_equal 'aaab', $1
   assert_equal 'b', $2
   assert_nil $3
@@ -562,7 +605,7 @@ assert('$1 to $9') do
   assert_nil $8
   assert_nil $9
 
-  onig_mismatch_data_example
+  OnigRegexp.new('abc').match('z')
   assert_nil $1
   assert_nil $2
   assert_nil $3
@@ -579,7 +622,7 @@ assert('default OnigRegexp.set_global_variables?') do
 end
 
 assert('change set_global_variables') do
-  m = onig_match_data_example
+  m = OnigRegexp.new('(\w+)(\w)').match('+aaabb-')
   assert_equal m[0], $~[0]
 
   OnigRegexp.set_global_variables = false
@@ -588,7 +631,7 @@ assert('change set_global_variables') do
   # global variables must be cleared when OnigRegexp.set_global_variables gets change
   assert_nil $~
 
-  onig_match_data_example
+  OnigRegexp.new('(\w+)(\w)').match('+aaabb-')
   assert_nil $~
 
   OnigRegexp.set_global_variables = true
@@ -642,7 +685,7 @@ Regexp = Object
 
 assert('OnigRegexp not default') do
   $~ = nil
-  onig_match_data_example
+  OnigRegexp.new('(a)').match('a')
   assert_nil $~
 end
 
