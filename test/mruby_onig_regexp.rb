@@ -191,6 +191,8 @@ end
 
 assert("OnigRegexp#match (none encoding)") do
   assert_equal 2, /\x82/n =~ "あ"
+  assert_equal 2, OnigRegexp.compile('\x82', 'in') =~ "あ"
+  assert_equal 2, OnigRegexp.compile('\x82', 'i', 'n') =~ "あ"
 end
 
 assert("OnigRegexp#match (with block)") do

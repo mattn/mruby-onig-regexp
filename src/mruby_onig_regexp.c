@@ -201,6 +201,8 @@ onig_regexp_initialize(mrb_state *mrb, mrb_value self) {
     if(strchr(str_flags, 'i')) { cflag |= ONIG_OPTION_IGNORECASE; }
     if(strchr(str_flags, 'x')) { cflag |= ONIG_OPTION_EXTEND; }
     if(strchr(str_flags, 'm')) { cflag |= ONIG_OPTION_MULTILINE; }
+    /* Newer mruby passes /n alongside /imx instead of as a third argument. */
+    if(mrb_nil_p(code) && strchr(str_flags, 'n')) { enc = ONIG_ENCODING_ASCII; }
   } else {
     mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown regexp flag: %S", flag);
   }
